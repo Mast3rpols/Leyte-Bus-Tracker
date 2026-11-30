@@ -10,7 +10,7 @@ import {
   estimateEtaMinutes,
 } from './data/leyteRoute';
 
-const STORAGE_KEY = 'leyte_bus_tracker_pings_v1';
+const STORAGE_KEY = 'leyte_bus_tracker_pings_v2';
 
 function rowToPing(row) {
   return {
@@ -49,14 +49,15 @@ export default function App() {
   const wakeLockRef = useRef(null);
 
   const [mode, setMode] = useState('WAITING'); // 'WAITING' | 'ON_BUS'
-  const [directionFilter, setDirectionFilter] = useState('ALL'); // 'ALL' | 'SOGOD_TO_ORMOC' | 'ORMOC_TO_SOGOD'
-  const [routeVariant, setRouteVariant] = useState('COASTAL'); // 'COASTAL' | 'INLAND'
+  const [directionFilter, setDirectionFilter] = useState('ALL');
+  const [routeVariant, setRouteVariant] = useState('COASTAL');
   const [selectedStopId, setSelectedStopId] = useState('baybay');
-  const [simulateBuses, setSimulateBuses] = useState(!isSupabaseConfigured);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
+  const [nowTick, setNowTick] = useState(Date.now());
 
   const [userLocation, setUserLocation] = useState(null);
   const [gpsError, setGpsError] = useState('');
+  const [lastSentAt, setLastSentAt] = useState(null);
 
   const [isSharing, setIsSharing] = useState(false);
   const [shareDirection, setShareDirection] = useState('SOGOD_TO_ORMOC');
@@ -73,10 +74,18 @@ export default function App() {
     }
   });
 
-  const [simProgress, setSimProgress] = useState(0.28);
-
   const activeStops = routeVariant === 'COASTAL' ? COASTAL_STOPS : INLAND_STOPS;
   const targetStop = activeStops.find((s) => s.id === selectedStopId) || activeStops[0];
+
+  // Refresh "Xs ago" and expire stale pings every 5 seconds
+  useEffect(() => {
+    const ticker = setInterval(() => {
+      const now = Date.now();
+      setNowTick(now);
+      setRawPings((prev) => prev.filter((p) => now - p.updatedAt < 180000));
+    }, 5000);
+    return () => clearInterval(ticker);
+  }, []);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -95,39 +104,28 @@ export default function App() {
     } catch {}
   }, [rawPings]);
 
-  useEffect(() => {
-    const onStorage = (e) => {
-      if (e.key === STORAGE_KEY && e.newValue) {
-        setRawPings(JSON.parse(e.newValue));
-      }
-    };
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, []);
-
-  // Fetch & subscribe to Supabase Realtime pings
+  // Fetch & subscribe to live Supabase Realtime pings from ALL users
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) return;
 
-    const cutoff = Date.now() - 180000;
-
     const fetchActivePings = async () => {
+      const cutoff = Date.now() - 180000;
       const { data, error } = await supabase
         .from('active_pings')
         .select('*')
         .gte('updated_at', cutoff);
 
-      if (!error && Array.isArray(data)) {
-        const mapped = data.map(rowToPing);
-        setRawPings((prev) => {
-          const keptSim = prev.filter((p) => p.isSimulated);
-          return [...keptSim, ...mapped];
-        });
+      if (error) {
+        setGpsError(`Database sync error: ${error.message}`);
+        return;
+      }
+      if (Array.isArray(data)) {
+        setRawPings(data.map(rowToPing));
       }
     };
 
     fetchActivePings();
-    const pollInterval = setInterval(fetchActivePings, 10000);
+    const pollInterval = setInterval(fetchActivePings, 8000);
 
     const channel = supabase
       .channel('public:active_pings')
@@ -157,92 +155,13 @@ export default function App() {
     };
   }, []);
 
-  // Simulated buses loop
-  useEffect(() => {
-    if (!simulateBuses) return;
-    const timer = setInterval(() => {
-      setSimProgress((prev) => (prev >= 0.95 ? 0.05 : prev + 0.008));
-    }, 2500);
-    return () => clearInterval(timer);
-  }, [simulateBuses]);
-
-  const getPointAlongStops = (stops, progress) => {
-    const scaled = progress * (stops.length - 1);
-    const idx = Math.min(Math.floor(scaled), stops.length - 2);
-    const frac = scaled - idx;
-    const a = stops[idx];
-    const b = stops[idx + 1];
-    return {
-      lat: a.lat + (b.lat - a.lat) * frac,
-      lng: a.lng + (b.lng - a.lng) * frac,
-    };
-  };
-
   const activeBuses = useMemo(() => {
-    const combined = [...rawPings];
-    if (simulateBuses) {
-      const now = Date.now();
-      const northPos = getPointAlongStops(COASTAL_STOPS, simProgress);
-      const southPos = getPointAlongStops(COASTAL_STOPS, 1 - simProgress * 0.85);
-      const inlandPos = getPointAlongStops(INLAND_STOPS, (simProgress + 0.2) % 0.9);
-
-      combined.push(
-        {
-          id: 'sim-1',
-          operator: 'Davao Metro Shuttle',
-          direction: 'SOGOD_TO_ORMOC',
-          routeVariant: 'COASTAL',
-          crowdLevel: 'SEATS_AVAILABLE',
-          lat: northPos.lat,
-          lng: northPos.lng,
-          speedKmh: 48,
-          updatedAt: now,
-          isSimulated: true,
-        },
-        {
-          id: 'sim-2',
-          operator: 'Davao Metro Shuttle',
-          direction: 'SOGOD_TO_ORMOC',
-          routeVariant: 'COASTAL',
-          crowdLevel: 'SEATS_AVAILABLE',
-          lat: northPos.lat + 0.0003,
-          lng: northPos.lng + 0.0002,
-          speedKmh: 48,
-          updatedAt: now,
-          isSimulated: true,
-        },
-        {
-          id: 'sim-3',
-          operator: 'Bachelor Express',
-          direction: 'ORMOC_TO_SOGOD',
-          routeVariant: 'COASTAL',
-          crowdLevel: 'STANDING',
-          lat: southPos.lat,
-          lng: southPos.lng,
-          speedKmh: 52,
-          updatedAt: now,
-          isSimulated: true,
-        },
-        {
-          id: 'sim-4',
-          operator: 'Ceres / Vallacar Transit',
-          direction: 'SOGOD_TO_ORMOC',
-          routeVariant: 'INLAND',
-          crowdLevel: 'SEATS_AVAILABLE',
-          lat: inlandPos.lat,
-          lng: inlandPos.lng,
-          speedKmh: 44,
-          updatedAt: now,
-          isSimulated: true,
-        }
-      );
-    }
-
-    return clusterPassengerPings(combined).filter((b) =>
+    return clusterPassengerPings(rawPings).filter((b) =>
       directionFilter === 'ALL' ? true : b.direction === directionFilter
     );
-  }, [rawPings, simulateBuses, simProgress, directionFilter]);
+  }, [rawPings, directionFilter, nowTick]);
 
+  // Initialize Leaflet Map
   useEffect(() => {
     if (mapRef.current || !mapContainerRef.current) return;
     const map = L.map(mapContainerRef.current, {
@@ -265,6 +184,7 @@ export default function App() {
     };
   }, []);
 
+  // Locate waiting user on load
   useEffect(() => {
     if (!('geolocation' in navigator)) return;
     navigator.geolocation.getCurrentPosition(
@@ -281,6 +201,7 @@ export default function App() {
     );
   }, []);
 
+  // Render map markers
   useEffect(() => {
     const layer = markersLayerRef.current;
     if (!layer) return;
@@ -353,8 +274,22 @@ export default function App() {
       return [...others, pingObj];
     });
 
-    if (isSupabaseConfigured && supabase && navigator.onLine) {
-      await supabase.from('active_pings').upsert(pingToRow(pingObj), { onConflict: 'id' });
+    if (!isSupabaseConfigured || !supabase) {
+      setGpsError('Supabase keys missing. Other users cannot see your location yet.');
+      return;
+    }
+
+    if (navigator.onLine) {
+      const { error } = await supabase
+        .from('active_pings')
+        .upsert(pingToRow(pingObj), { onConflict: 'id' });
+
+      if (error) {
+        setGpsError(`Failed to send location: ${error.message}`);
+      } else {
+        setGpsError('');
+        setLastSentAt(Date.now());
+      }
     }
   };
 
@@ -378,6 +313,7 @@ export default function App() {
         const { latitude, longitude, speed } = pos.coords;
         const speedKmh = speed != null ? Math.min(130, Math.max(0, speed * 3.6)) : 40;
         setUserLocation({ lat: latitude, lng: longitude });
+        mapRef.current?.panTo([latitude, longitude]);
 
         publishPing({
           id: mySessionId,
@@ -394,11 +330,11 @@ export default function App() {
       },
       (err) => {
         setGpsError(
-          `GPS Error (${err.message}). Make sure Location is ON and you are on localhost or HTTPS.`
+          `GPS Error (${err.message}). Allow Location permission in browser settings and turn on phone GPS.`
         );
         setIsSharing(false);
       },
-      { enableHighAccuracy: true, maximumAge: 4000, timeout: 15000 }
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
     );
   };
 
@@ -413,6 +349,7 @@ export default function App() {
     }
     setRawPings((prev) => prev.filter((p) => p.id !== mySessionId));
     setIsSharing(false);
+    setLastSentAt(null);
 
     if (isSupabaseConfigured && supabase && navigator.onLine) {
       await supabase.from('active_pings').delete().eq('id', mySessionId);
@@ -436,31 +373,18 @@ export default function App() {
           <div>
             <h1 className="text-sm font-bold leading-tight">Leyte Bus Tracker</h1>
             <p className="text-[11px] text-slate-400">
-              Sogod ↔ Ormoc • {isSupabaseConfigured ? 'Supabase Cloud' : 'Local Mode'}
+              Sogod ↔ Ormoc • {isSupabaseConfigured ? 'Live Cloud Sync' : 'Offline Mode'}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setSimulateBuses((s) => !s)}
-            className={`px-2 py-1 rounded text-[11px] font-semibold border transition ${
-              simulateBuses
-                ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
-                : 'bg-slate-800 border-slate-700 text-slate-400'
-            }`}
-          >
-            {simulateBuses ? 'Sim: ON' : 'Sim: OFF'}
-          </button>
-
-          <span
-            className={`flex items-center gap-1 text-[11px] px-2 py-1 rounded-full ${
-              isOnline ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/20 text-rose-400'
-            }`}
-          >
-            {isOnline ? '● Live' : '○ Offline'}
-          </span>
-        </div>
+        <span
+          className={`flex items-center gap-1 text-[11px] px-2 py-1 rounded-full ${
+            isOnline ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/20 text-rose-400'
+          }`}
+        >
+          {isOnline ? '● Live' : '○ Offline'}
+        </span>
       </header>
 
       <div className="grid grid-cols-2 gap-1.5 p-2 bg-slate-900/90 border-b border-slate-800 z-20">
@@ -547,18 +471,18 @@ export default function App() {
 
             {activeBuses.length === 0 ? (
               <p className="text-xs text-slate-400 text-center py-4">
-                No active passenger-tracked buses on this filter right now.
+                No active passenger-tracked buses right now. Ask a passenger on board to tap "I am On a Bus" to broadcast!
               </p>
             ) : (
               <div className="space-y-2">
                 {activeBuses.map((bus) => {
                   const isNorth = bus.direction === 'SOGOD_TO_ORMOC';
                   const eta = estimateEtaMinutes(bus, targetStop);
-                  const secAgo = Math.max(1, Math.round((Date.now() - bus.updatedAt) / 1000));
+                  const secAgo = Math.max(1, Math.round((nowTick - bus.updatedAt) / 1000));
                   return (
                     <div
                       key={bus.id}
-                      onClick={() => mapRef.current?.flyTo([bus.lat, bus.lng], 13)}
+                      onClick={() => mapRef.current?.flyTo([bus.lat, bus.lng], 14)}
                       className="p-2.5 rounded-xl bg-slate-800/90 border border-slate-700/80 flex items-center justify-between active:scale-[0.99] cursor-pointer"
                     >
                       <div className="space-y-1">
@@ -657,6 +581,13 @@ export default function App() {
                 ))}
               </div>
             </div>
+
+            {isSharing && lastSentAt && (
+              <div className="p-2 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-[11px] text-emerald-300">
+                ✓ Broadcasting live location to all waiting commuters (last sent{' '}
+                {Math.max(1, Math.round((nowTick - lastSentAt) / 1000))}s ago)
+              </div>
+            )}
 
             {gpsError && (
               <div className="p-2 rounded-lg bg-rose-500/20 border border-rose-500/40 text-[11px] text-rose-200">
